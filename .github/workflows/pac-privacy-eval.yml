@@ -1,0 +1,244 @@
+name: PAC Privacy Leakage Evaluation
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      include_dp:
+        description: "Include DP fine-tuned configuration"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  pac-privacy-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONHASHSEED: "0"
+      CUBLAS_WORKSPACE_CONFIG: ":4096:8"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      GLOBAL_SEED: "1337"
+      EVAL_SCRIPT: scripts/eval_leakage.py
+      RESULTS_DIR: ci_artifacts/privacy_eval
+
+    steps:
+      - name: Initial checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Self-heal corrupted or partial checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          healthy_checkout=true
+
+          if [[ ! -d .git ]]; then
+            echo "::warning::Missing .git directory; checkout marked unhealthy."
+            healthy_checkout=false
+          fi
+
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::warning::git rev-parse failed; checkout marked unhealthy."
+            healthy_checkout=false
+          fi
+
+          if ! git fsck --full --strict >/dev/null 2>&1; then
+            echo "::warning::git fsck failed; checkout marked unhealthy."
+            healthy_checkout=false
+          fi
+
+          if [[ "${healthy_checkout}" == "false" ]]; then
+            echo "Self-healing checkout by wiping workspace and re-cloning repository..."
+            repo_url="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            temp_dir="${RUNNER_TEMP}/repo-self-heal"
+            rm -rf "$temp_dir"
+            git clone --no-tags --depth=1 "$repo_url" "$temp_dir"
+            find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            cp -a "$temp_dir"/. "$GITHUB_WORKSPACE"/
+          else
+            echo "Checkout health check passed."
+          fi
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Build self-repairing virtual environment (10 retries)
+        shell: bash
+        run: |
+          set -euo pipefail
+          max_retries=10
+          attempt=1
+          success=0
+
+          while [[ $attempt -le $max_retries ]]; do
+            echo "[venv] Attempt ${attempt}/${max_retries}"
+            rm -rf .venv
+            if python -m venv .venv; then
+              source .venv/bin/activate
+              python -m pip install --upgrade pip setuptools wheel
+
+              if [[ -f requirements-ci.txt ]]; then
+                pip install -r requirements-ci.txt && success=1 && break
+              elif [[ -f requirements.txt ]]; then
+                pip install -r requirements.txt && success=1 && break
+              else
+                echo "No requirements file found; continuing with base tooling only."
+                success=1
+                break
+              fi
+            fi
+
+            attempt=$((attempt + 1))
+            sleep 5
+          done
+
+          if [[ "$success" -ne 1 ]]; then
+            echo "::error::Failed to create a working virtual environment after ${max_retries} attempts."
+            exit 1
+          fi
+
+      - name: Validate evaluation entrypoint exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$EVAL_SCRIPT" ]]; then
+            echo "::error::Evaluation entrypoint '$EVAL_SCRIPT' not found."
+            exit 1
+          fi
+
+      - name: Run leakage tests and enforce PAC bounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+
+          mkdir -p "$RESULTS_DIR/raw" "$RESULTS_DIR/final" "$RESULTS_DIR/logs"
+
+          include_dp="false"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            include_dp="${{ github.event.inputs.include_dp }}"
+          elif [[ -f configs/dp_finetuned.yaml || -f configs/dp_finetuned.json ]]; then
+            include_dp="true"
+          fi
+
+          configs=("baseline" "pac_enforced")
+          if [[ "$include_dp" == "true" ]]; then
+            configs+=("dp_finetuned")
+          fi
+
+          run_eval() {
+            local config_name="$1"
+            local run_id="$2"
+            local out_json="$RESULTS_DIR/raw/${config_name}.run${run_id}.json"
+            local out_log="$RESULTS_DIR/logs/${config_name}.run${run_id}.log"
+
+            python "$EVAL_SCRIPT" \
+              --config "$config_name" \
+              --mode ci-light \
+              --tests mia rare_sequence prompt_memorization \
+              --seed "$GLOBAL_SEED" \
+              --output "$out_json" \
+              --enforcement-log "$out_log"
+          }
+
+          canonicalize() {
+            local in_file="$1"
+            local out_file="$2"
+            python - "$in_file" "$out_file" <<'PY'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, sort_keys=True, separators=(",",":"))
+PY
+          }
+
+          cp "$EVAL_SCRIPT" "$RESULTS_DIR/logs/eval_script_snapshot.py"
+
+          for cfg in "${configs[@]}"; do
+            echo "=== Evaluating ${cfg} ==="
+
+            run_eval "$cfg" 1
+            run_eval "$cfg" 2
+
+            canonicalize "$RESULTS_DIR/raw/${cfg}.run1.json" "$RESULTS_DIR/raw/${cfg}.run1.canon.json"
+            canonicalize "$RESULTS_DIR/raw/${cfg}.run2.json" "$RESULTS_DIR/raw/${cfg}.run2.canon.json"
+
+            if cmp -s "$RESULTS_DIR/raw/${cfg}.run1.canon.json" "$RESULTS_DIR/raw/${cfg}.run2.canon.json"; then
+              cp "$RESULTS_DIR/raw/${cfg}.run1.json" "$RESULTS_DIR/final/${cfg}.json"
+            else
+              echo "::warning::Nondeterminism detected for ${cfg}; running tie-breaker."
+              run_eval "$cfg" 3
+              canonicalize "$RESULTS_DIR/raw/${cfg}.run3.json" "$RESULTS_DIR/raw/${cfg}.run3.canon.json"
+
+              if cmp -s "$RESULTS_DIR/raw/${cfg}.run1.canon.json" "$RESULTS_DIR/raw/${cfg}.run3.canon.json"; then
+                cp "$RESULTS_DIR/raw/${cfg}.run1.json" "$RESULTS_DIR/final/${cfg}.json"
+              elif cmp -s "$RESULTS_DIR/raw/${cfg}.run2.canon.json" "$RESULTS_DIR/raw/${cfg}.run3.canon.json"; then
+                cp "$RESULTS_DIR/raw/${cfg}.run2.json" "$RESULTS_DIR/final/${cfg}.json"
+              else
+                echo "::error::Unresolved nondeterminism for ${cfg} across three runs."
+                exit 1
+              fi
+            fi
+
+            python - "$cfg" "$RESULTS_DIR/final/${cfg}.json" <<'PY'
+import json, sys
+cfg, fp = sys.argv[1], sys.argv[2]
+with open(fp, "r", encoding="utf-8") as f:
+    obj = json.load(f)
+
+for key in ("mia", "rare_sequence", "prompt_memorization"):
+    if key not in obj:
+        raise SystemExit(f"Missing required metric block: {key}")
+
+controller_active = obj.get("privacy_controller_active")
+if cfg in {"pac_enforced", "dp_finetuned"} and controller_active is not True:
+    raise SystemExit("Privacy controller failed to activate for enforced configuration")
+
+bound = obj.get("enforced_bound")
+leakage = obj.get("aggregate_leakage")
+if cfg in {"pac_enforced", "dp_finetuned"}:
+    if bound is None or leakage is None:
+        raise SystemExit("Missing enforced_bound or aggregate_leakage for enforced configuration")
+    if leakage > bound:
+        raise SystemExit(f"Leakage {leakage} exceeded enforced bound {bound}")
+PY
+          done
+
+          python - <<'PY'
+import glob, json, os
+rows = []
+for fp in sorted(glob.glob("ci_artifacts/privacy_eval/final/*.json")):
+    with open(fp, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    rows.append({
+        "config": os.path.basename(fp).replace(".json", ""),
+        "aggregate_leakage": obj.get("aggregate_leakage"),
+        "enforced_bound": obj.get("enforced_bound"),
+        "privacy_controller_active": obj.get("privacy_controller_active"),
+    })
+with open("ci_artifacts/privacy_eval/summary.json", "w", encoding="utf-8") as f:
+    json.dump(rows, f, indent=2, sort_keys=True)
+PY
+
+      - name: Upload leakage metrics and enforcement logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pac-privacy-eval-artifacts
+          path: ci_artifacts/privacy_eval
+          if-no-files-found: error
