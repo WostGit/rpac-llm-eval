@@ -1,0 +1,197 @@
+name: PAC Privacy Leakage Evaluation
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pac-privacy-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHON_VERSION: "3.10"
+      PYTHONHASHSEED: "0"
+      EVAL_SEED: "20260320"
+      ENFORCED_BOUND: "0.12"
+      INCLUDE_DP_MODEL: "true"
+    steps:
+      - name: Initial checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify repository integrity and self-heal checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          repair=false
+
+          if [ ! -d .git ]; then
+            echo "Missing .git directory; checkout may be corrupted."
+            repair=true
+          elif ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "Not inside a git work tree; checkout appears partial."
+            repair=true
+          elif ! git fsck --no-progress --no-dangling >/dev/null 2>&1; then
+            echo "git fsck failed; repository corruption detected."
+            repair=true
+          fi
+
+          if [ "$repair" = true ]; then
+            echo "Repairing workspace by wiping and re-cloning repository..."
+            find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            git clone --no-tags --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+            git checkout "${{ github.sha }}"
+            git fsck --no-progress --no-dangling
+          fi
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies in self-repairing virtualenv (10 retries)
+        shell: bash
+        run: |
+          set -euo pipefail
+          attempts=10
+          i=1
+          while [ "$i" -le "$attempts" ]; do
+            echo "Dependency install attempt $i/$attempts"
+            rm -rf .venv
+            python -m venv .venv
+            source .venv/bin/activate
+            python -m pip install --upgrade pip setuptools wheel
+            if python -m pip install -r requirements.txt; then
+              echo "Dependency installation succeeded."
+              exit 0
+            fi
+            echo "Dependency installation failed; cleaning environment before retry."
+            deactivate || true
+            rm -rf .venv
+            i=$((i+1))
+            sleep 2
+          done
+          echo "Dependency installation failed after $attempts attempts." >&2
+          exit 1
+
+      - name: Run PAC leakage eval (pass 1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          include_dp=""
+          if [ "${INCLUDE_DP_MODEL}" = "true" ]; then
+            include_dp="--include-dp"
+          fi
+          python scripts/ci/pac_leakage_eval.py \
+            --out-dir artifacts/run1 \
+            --seed "${EVAL_SEED}" \
+            --enforced-bound "${ENFORCED_BOUND}" \
+            ${include_dp}
+
+      - name: Run PAC leakage eval (pass 2 for nondeterminism detection)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          include_dp=""
+          if [ "${INCLUDE_DP_MODEL}" = "true" ]; then
+            include_dp="--include-dp"
+          fi
+          python scripts/ci/pac_leakage_eval.py \
+            --out-dir artifacts/run2 \
+            --seed "${EVAL_SEED}" \
+            --enforced-bound "${ENFORCED_BOUND}" \
+            ${include_dp}
+
+      - name: Detect and mitigate nondeterminism
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash1=$(sha256sum artifacts/run1/leakage_metrics.json | awk '{print $1}')
+          hash2=$(sha256sum artifacts/run2/leakage_metrics.json | awk '{print $1}')
+
+          if [ "$hash1" = "$hash2" ]; then
+            echo "Deterministic output confirmed on first re-run."
+            cp artifacts/run1/leakage_metrics.json artifacts/final_leakage_metrics.json
+            cp artifacts/run1/bound_values.json artifacts/final_bound_values.json
+            cat artifacts/run1/enforcement.log > artifacts/final_enforcement.log
+            echo "nondeterminism_detected=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Nondeterminism detected between pass1 and pass2; running pass3 for mitigation."
+          source .venv/bin/activate
+          include_dp=""
+          if [ "${INCLUDE_DP_MODEL}" = "true" ]; then
+            include_dp="--include-dp"
+          fi
+          python scripts/ci/pac_leakage_eval.py \
+            --out-dir artifacts/run3 \
+            --seed "${EVAL_SEED}" \
+            --enforced-bound "${ENFORCED_BOUND}" \
+            ${include_dp}
+
+          hash3=$(sha256sum artifacts/run3/leakage_metrics.json | awk '{print $1}')
+
+          if [ "$hash1" = "$hash3" ]; then
+            cp artifacts/run1/leakage_metrics.json artifacts/final_leakage_metrics.json
+            cp artifacts/run1/bound_values.json artifacts/final_bound_values.json
+            {
+              cat artifacts/run1/enforcement.log
+              echo "mitigation=selected_run1"
+            } > artifacts/final_enforcement.log
+          elif [ "$hash2" = "$hash3" ]; then
+            cp artifacts/run2/leakage_metrics.json artifacts/final_leakage_metrics.json
+            cp artifacts/run2/bound_values.json artifacts/final_bound_values.json
+            {
+              cat artifacts/run2/enforcement.log
+              echo "mitigation=selected_run2"
+            } > artifacts/final_enforcement.log
+          else
+            echo "Unable to mitigate nondeterminism: all three runs differ." >&2
+            echo "hash1=$hash1 hash2=$hash2 hash3=$hash3" >&2
+            exit 1
+          fi
+
+      - name: Validate enforcement activation and bounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          metrics = json.loads(Path("artifacts/final_leakage_metrics.json").read_text())
+
+          failures = []
+          for item in metrics["results"]:
+            cfg = item["config"]
+            if cfg != "baseline" and not item["enforcement_active"]:
+              failures.append(f"privacy controller failed to activate for {cfg}")
+            if cfg != "baseline" and not item["passed_bound"]:
+              failures.append(
+                f"leakage exceeded bound for {cfg}: {item['max_leakage']} > {item['bound']}"
+              )
+
+          if failures:
+            print("PRIVACY GATE FAILURE")
+            for f in failures:
+              print(f" - {f}")
+            raise SystemExit(1)
+          print("Privacy gate passed.")
+          PY
+
+      - name: Upload leakage metrics and logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pac-privacy-eval-artifacts
+          path: |
+            artifacts/**/*.json
+            artifacts/**/*.log
+          if-no-files-found: error
