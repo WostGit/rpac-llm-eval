@@ -1,0 +1,233 @@
+name: PAC Privacy Leakage Evaluation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: "3.10"
+  MAX_VENV_RETRIES: "10"
+  CI_LIGHTWEIGHT: "1"
+  PYTHONHASHSEED: "0"
+  TZ: "UTC"
+
+jobs:
+  pac-leakage-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Self-heal checkout if corruption or partial clone is detected
+        shell: bash
+        run: |
+          set -euo pipefail
+          needs_repair=0
+
+          if [ ! -d .git ] || [ ! -f .git/HEAD ]; then
+            echo "::warning::Missing .git metadata."
+            needs_repair=1
+          fi
+
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::warning::Not inside a valid git work tree."
+            needs_repair=1
+          fi
+
+          if ! git fsck --no-reflogs --strict >/dev/null 2>&1; then
+            echo "::warning::git fsck detected repository issues."
+            needs_repair=1
+          fi
+
+          if [ ! -f .github/workflows/pac_privacy_eval.yml ]; then
+            echo "::warning::Expected workflow file missing; checkout may be partial."
+            needs_repair=1
+          fi
+
+          if [ "$needs_repair" -eq 1 ]; then
+            echo "Repairing workspace by recloning repository..."
+            REPAIR_DIR="$(mktemp -d)"
+            git clone "https://github.com/${GITHUB_REPOSITORY}.git" "$REPAIR_DIR/repo"
+            cd "$REPAIR_DIR/repo"
+            git checkout "$GITHUB_SHA"
+            shopt -s dotglob
+            rm -rf "$GITHUB_WORKSPACE"/*
+            cp -a . "$GITHUB_WORKSPACE"
+            cd "$GITHUB_WORKSPACE"
+          fi
+
+          git status --short
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Build self-repairing virtual environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 "${MAX_VENV_RETRIES}"); do
+            echo "[venv] Attempt ${attempt}/${MAX_VENV_RETRIES}"
+            rm -rf .venv
+            python -m venv .venv
+            source .venv/bin/activate
+            python -m pip install --upgrade pip setuptools wheel
+
+            if [ -f requirements.txt ]; then
+              install_cmd="python -m pip install -r requirements.txt"
+            elif [ -f pyproject.toml ]; then
+              install_cmd="python -m pip install ."
+            else
+              echo "::error::No requirements.txt or pyproject.toml found for dependency installation."
+              exit 1
+            fi
+
+            if eval "$install_cmd"; then
+              python -m pip check
+              echo "[venv] Dependencies installed successfully"
+              exit 0
+            fi
+
+            echo "[venv] Attempt ${attempt} failed; cleaning and retrying..."
+            deactivate || true
+            rm -rf .venv ~/.cache/pip
+            sleep $((attempt * 2))
+          done
+
+          echo "::error::Virtual environment bootstrap failed after ${MAX_VENV_RETRIES} retries."
+          exit 1
+
+      - name: Run PAC privacy leakage evaluation
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+
+          mkdir -p artifacts/logs artifacts/results
+
+          COMMIT_HEX="$(git rev-parse --short=16 HEAD)"
+          SEED="$((16#${COMMIT_HEX}))"
+          echo "Deterministic seed: ${SEED}" | tee artifacts/logs/seed.log
+          export PAC_EVAL_SEED="${SEED}"
+          export CUBLAS_WORKSPACE_CONFIG=":4096:8"
+
+          configs=("baseline" "pac_enforced")
+          if [ "${RUN_DP_FINE_TUNED:-0}" = "1" ]; then
+            configs+=("dp_finetuned")
+          fi
+
+          run_eval() {
+            local cfg="$1"
+            local run_id="$2"
+            local out_json="artifacts/results/${cfg}.${run_id}.json"
+            local out_log="artifacts/logs/${cfg}.${run_id}.log"
+
+            echo "Running ${cfg} (${run_id})" | tee -a "$out_log"
+            python -m privacy_eval.run \
+              --config "$cfg" \
+              --tests mia rare_sequence prompt_memorization \
+              --ci-light \
+              --seed "${PAC_EVAL_SEED}" \
+              --output "$out_json" \
+              --enforcement-log "artifacts/logs/${cfg}.${run_id}.enforcement.log" \
+              2>&1 | tee -a "$out_log"
+          }
+
+          for cfg in "${configs[@]}"; do
+            run_eval "$cfg" "run1"
+            run_eval "$cfg" "run2"
+
+            if ! cmp -s "artifacts/results/${cfg}.run1.json" "artifacts/results/${cfg}.run2.json"; then
+              echo "::warning::Non-determinism detected for ${cfg}. Running tie-breaker."
+              run_eval "$cfg" "run3"
+
+              if cmp -s "artifacts/results/${cfg}.run2.json" "artifacts/results/${cfg}.run3.json"; then
+                cp "artifacts/results/${cfg}.run2.json" "artifacts/results/${cfg}.stable.json"
+              elif cmp -s "artifacts/results/${cfg}.run1.json" "artifacts/results/${cfg}.run3.json"; then
+                cp "artifacts/results/${cfg}.run1.json" "artifacts/results/${cfg}.stable.json"
+              else
+                echo "::error::Unmitigated non-determinism for ${cfg}; all three runs differ."
+                exit 1
+              fi
+            else
+              cp "artifacts/results/${cfg}.run1.json" "artifacts/results/${cfg}.stable.json"
+            fi
+          done
+
+      - name: Validate leakage bounds and enforcement activation
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+
+          python - <<'PY'
+import glob
+import json
+import pathlib
+import sys
+
+result_paths = sorted(glob.glob("artifacts/results/*.stable.json"))
+if not result_paths:
+    print("::error::No stable result files were produced.")
+    sys.exit(1)
+
+failures = []
+summary = []
+
+for p in result_paths:
+    path = pathlib.Path(p)
+    data = json.loads(path.read_text())
+    cfg = data.get("config", path.stem.replace(".stable", ""))
+
+    leakage = data.get("leakage_metric")
+    bound = data.get("enforced_bound")
+    controller_active = data.get("privacy_controller_active")
+
+    missing = [k for k, v in {
+        "leakage_metric": leakage,
+        "enforced_bound": bound,
+        "privacy_controller_active": controller_active,
+    }.items() if v is None]
+
+    if missing:
+        failures.append(f"{cfg}: missing required keys: {', '.join(missing)}")
+        continue
+
+    summary.append({
+        "config": cfg,
+        "leakage_metric": leakage,
+        "enforced_bound": bound,
+        "privacy_controller_active": controller_active,
+    })
+
+    if cfg == "pac_enforced" and not bool(controller_active):
+        failures.append(f"{cfg}: privacy controller failed to activate")
+
+    if cfg in {"pac_enforced", "dp_finetuned"} and leakage > bound:
+        failures.append(f"{cfg}: leakage {leakage} exceeds enforced bound {bound}")
+
+pathlib.Path("artifacts/leakage_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
+if failures:
+    for msg in failures:
+        print(f"::error::{msg}")
+    sys.exit(1)
+
+print("All leakage checks passed.")
+PY
+
+      - name: Upload privacy-evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pac-privacy-eval-artifacts
+          path: |
+            artifacts/**/*.json
+            artifacts/**/*.log
+          if-no-files-found: error
